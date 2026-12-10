@@ -4,7 +4,7 @@ library(sf)
 library(ggspatial)
 library(prettymapr)
 MBTA_STOPS <- read_csv( 
-  "C:/Users/Tayln/Downloads/MBTA_Systemwide_GTFS_Map_WFL1_-1626807091921385667.csv")
+  "MBTA_Systemwide_GTFS_Map_WFL1_-1626807091921385667.csv")
 
 
 MBTA_NOGLX <- MBTA_STOPS |>
