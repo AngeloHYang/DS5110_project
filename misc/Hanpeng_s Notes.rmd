@@ -1,0 +1,131 @@
+# Hanpeng's Notes
+
+Gated Entry Data: https://mbta-massdot.opendata.arcgis.com/datasets/7859894afb5641ce91a2bb03599fdf5b/about
+
+Copying and modifying based on my homework 2:
+
+```{r, message=FALSE}
+library(tidyverse)
+
+# df1 <- read_csv("GSE_by_year/GSE_2023.csv")
+# df2 <- read_csv("GSE_by_year/GSE_2024.csv")
+# df3 <- read_csv("GSE_by_year/GSE_2025.csv")
+# df4 <- read_csv("GSE_by_year/GSE_2026.csv")
+
+# df <- bind_rows(df1, df2, df3, df4) %>%
+#     filter(service_date >= "2023-09-01" & service_date <= "2026-08-31") %>%
+#     filter(station_name == "Ruggles") %>%
+#     select(service_date, time_period, gated_entries)
+
+df <- map_dfr(paste0("GSE_by_year/GSE_", 2019:2024, ".csv"), read_csv)
+```
+
+```{r}
+glimpse(df)
+```
+
+Suppose we could explore the gated entry data of each station with the granularity of daily, monthly, quarterly, and yearly.
+
+Unless it's important otherwise, by default, for stations that have several lines, I'm gonna aggregate the gated entries.
+
+Notice the range of dates in the dataset: 
+
+```{r}
+range(df$service_date)
+```
+
+## Daily
+
+```{r, message=FALSE, fig.width=12, fig.height=20}
+library(ggplot2)
+
+df_station <- df %>%
+    group_by(station_name, service_date) %>%
+    summarise(
+        gated_entries = sum(gated_entries, na.rm = TRUE),
+        .groups = "drop"
+    )
+
+# Sort by total gated entries
+# df_station <- df_station %>%
+#     mutate(
+#         station_name = fct_reorder(
+#             station_name,
+#             gated_entries,
+#             .fun = sum,
+#             .desc = TRUE
+#         )
+#     )
+
+ggplot(df_station, aes(x = service_date, y = gated_entries)) +
+    geom_line() +
+    facet_wrap(~station_name, scales = "free_y", ncol = 4) +
+    scale_y_continuous(
+        labels = scales::label_number(
+            scale_cut = scales::cut_short_scale()
+        )
+    )
+```
+
+## Monthly
+
+```{r, message=FALSE, fig.width=12, fig.height=20}
+df_station_monthly <- df_station %>%
+    mutate(month = as.Date(format(service_date, "%Y-%m-01"))) %>%
+    group_by(station_name, month) %>%
+    summarise(
+        gated_entries = sum(gated_entries, na.rm = TRUE),
+        .groups = "drop"
+    )
+
+ggplot(df_station_monthly, aes(x = month, y = gated_entries)) +
+    geom_line() +
+    facet_wrap(~station_name, scales = "free_y", ncol = 4) +
+    scale_y_continuous(
+        labels = scales::label_number(
+            scale_cut = scales::cut_short_scale()
+        )
+    )
+```
+
+## Quarterly
+
+```{r, message=FALSE, fig.width=12, fig.height=20}
+df_station_quarterly <- df_station %>%
+    mutate(quarter = as.Date(cut(service_date, "quarter"))) %>%
+    group_by(station_name, quarter) %>%
+    summarise(
+        gated_entries = sum(gated_entries, na.rm = TRUE),
+        .groups = "drop"
+    )
+
+ggplot(df_station_quarterly, aes(x = quarter, y = gated_entries)) +
+    geom_line() +
+    facet_wrap(~station_name, scales = "free_y", ncol = 4) +
+    scale_y_continuous(
+        labels = scales::label_number(
+            scale_cut = scales::cut_short_scale()
+        )
+    )
+```
+
+## Yearly
+
+```{r, message=FALSE, fig.width=12, fig.height=20}
+df_station_yearly <- df_station %>%
+    mutate(year = as.Date(format(service_date, "%Y-01-01"))) %>%
+    group_by(station_name, year) %>%
+    summarise(
+        gated_entries = sum(gated_entries, na.rm = TRUE),
+        .groups = "drop"
+    )
+
+ggplot(df_station_yearly, aes(x = year, y = gated_entries)) +
+    geom_line() +
+    facet_wrap(~station_name, scales = "free_y", ncol = 4) +
+    scale_y_continuous(
+        labels = scales::label_number(
+            scale_cut = scales::cut_short_scale()
+        )
+    )
+```
