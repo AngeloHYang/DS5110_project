@@ -291,6 +291,23 @@ station_summary <- stations %>%
   left_join(rid_summary, by = "stop_id") %>%
   mutate(
     has_ridership = !is.na(entries_2019) & !is.na(entries_2024),
+    recovery_status = case_when(
+      !has_ridership ~ "No comparable GSE data",
+      ridership_recovery < 0.50 ~ "Below 50% of 2019",
+      ridership_recovery < 0.75 ~ "50–74% of 2019",
+      ridership_recovery < 1.00 ~ "75–99% of 2019",
+      TRUE ~ "Recovered or above 2019"
+    ),
+    recovery_status = factor(
+      recovery_status,
+      levels = c(
+        "No comparable GSE data",
+        "Below 50% of 2019",
+        "50–74% of 2019",
+        "75–99% of 2019",
+        "Recovered or above 2019"
+      )
+    ),
     # any full-year gated data at all (61 stations). Charles/MGH and Wollaston are
     # gated but closed for renovation in 2019, so they lack a 2019 value.
     is_gated = stop_id %in% ridership$stop_id,
@@ -313,6 +330,76 @@ cat(
 
 write_csv(station_summary, "station_summary.csv")
 write_csv(panel, "station_year_panel.csv")
+
+recovery_stats <- station_summary %>%
+  filter(has_ridership) %>%
+  summarise(
+    stations = n(),
+    mean_recovery = mean(ridership_recovery, na.rm = TRUE),
+    median_recovery = median(ridership_recovery, na.rm = TRUE)
+  )
+
+recovery_counts <- station_summary %>%
+  filter(has_ridership) %>%
+  count(recovery_status, name = "stations") %>%
+  mutate(percent = stations / sum(stations))
+
+cat(
+  "Stations with comparable 2019 and 2024 ridership:",
+  recovery_stats$stations,
+  "| mean recovery:",
+  round(100 * recovery_stats$mean_recovery, 1),
+  "% | median recovery:",
+  round(100 * recovery_stats$median_recovery, 1),
+  "%\n"
+)
+
+recovery_counts %>%
+  knitr::kable(
+    digits = c(0, 0, 3),
+    col.names = c("Recovery status", "Stations", "Share"),
+    caption = "Ridership recovery groups among stations with comparable 2019 and 2024 GSE data"
+  )
+
+strongest_recovery <- station_summary %>%
+  filter(has_ridership) %>%
+  arrange(desc(ridership_recovery)) %>%
+  select(
+    stop_name,
+    recovery_status,
+    entries_2019,
+    entries_2024,
+    ridership_recovery
+  ) %>%
+  mutate(
+    ridership_recovery = scales::percent(ridership_recovery, accuracy = 0.1)
+  ) %>%
+  head(5)
+
+weakest_recovery <- station_summary %>%
+  filter(has_ridership) %>%
+  arrange(ridership_recovery) %>%
+  select(
+    stop_name,
+    recovery_status,
+    entries_2019,
+    entries_2024,
+    ridership_recovery
+  ) %>%
+  mutate(
+    ridership_recovery = scales::percent(ridership_recovery, accuracy = 0.1)
+  ) %>%
+  head(5)
+
+bind_rows(
+  strongest_recovery %>% mutate(group = "Highest recovery"),
+  weakest_recovery %>% mutate(group = "Lowest recovery")
+) %>%
+  select(group, stop_name, ridership_recovery) %>%
+  knitr::kable(
+    col.names = c("Group", "Station", "2024 / 2019"),
+    caption = "Stations with the highest and lowest ridership recovery"
+  )
 
 station_summary %>%
   arrange(desc(housing_alloc_2010_24)) %>%
@@ -406,18 +493,24 @@ ggplot() +
   map_theme +
   geom_sf(
     data = catchments,
-    aes(fill = ridership_recovery),
-    alpha = 0.7,
+    aes(fill = recovery_status),
+    alpha = 0.8,
     color = NA
   ) +
-  scale_fill_viridis_c(
-    labels = scales::percent,
+  scale_fill_manual(
+    values = c(
+      "No comparable GSE data" = "grey80",
+      "Below 50% of 2019" = "#d7191c",
+      "50–74% of 2019" = "#fdae61",
+      "75–99% of 2019" = "#abd9e9",
+      "Recovered or above 2019" = "#2c7bb6"
+    ),
     na.value = "grey80",
-    name = "2024 entries\nvs 2019"
+    name = "2024 vs 2019"
   ) +
   labs(
     title = "Ridership recovery, 2024 vs 2019",
-    subtitle = "Grey = no gated-entry data"
+    subtitle = "Stations grouped by comparable gated-entry recovery"
   )
 ```
 

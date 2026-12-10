@@ -54,3 +54,8 @@ src/*.o
 src/*.so
 src/*.dll
 /rosm.cache
+/Data-Science-Final-Project_files
+/Data Science Final Project_files
+station_summary.csv
+station_year_panel.csv
+Data Science Final Project.html
