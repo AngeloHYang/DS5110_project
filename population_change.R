@@ -3,7 +3,7 @@ library(sf)
 library(tidycensus)
 
 # uncomment Line 6 the first time you run this to install my API key, then comment it out again
-# census_api_key("bb0535a4400bed47a2edd7205c0f8b9148562cd4", install = TRUE) 
+# census_api_key("YOUR CENSUS API KEY HERE", install = TRUE) 
 
 options(tigris_use_cache = TRUE)
 
