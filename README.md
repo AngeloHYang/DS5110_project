@@ -50,8 +50,5 @@ All analysis is written in **R** (tidyverse, sf, tidycensus, ggplot2).
 This project uses R 4.x and RStudio or Positron. From an R console, install the required R packages with:
 
 ```r
-install.packages(c(
-  "tidyverse", "sf", "ggspatial", "prettymapr", "rosm",
-  "patchwork", "janitor", "lubridate", "tidycensus", "tinytex"
-))
+install.packages(c("tidyverse", "sf", "ggspatial", "prettymapr", "rosm"))
 ```
