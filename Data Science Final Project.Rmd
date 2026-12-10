@@ -1,0 +1,522 @@
+---
+title: "MBTA station catchments: development, population and ridership"
+output:
+  pdf_document:
+    toc: true
+    fig_caption: false
+geometry: margin=0.8in
+fontsize: 10pt
+header-includes:
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+---
+
+```{r setup, include=FALSE}
+# PDF needs a LaTeX install. One time: install.packages("tinytex"); tinytex::install_tinytex()
+knitr::opts_chunk$set(
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 7,
+  fig.height = 5,
+  out.width = "100%"
+)
+options(width = 90)
+```
+
+# 0. Before you run
+
+Put these in the same folder as this file (or open it from an RStudio Project):
+
+- `massbuilds.csv`
+- `MBTA_NOGLX.csv`
+- `station_population_change.csv`
+- EITHER `ridership_station_year.csv` OR the unzipped `GSE_by_year/` folder (the file is built from the folder if it is missing)
+
+One-time install:
+`install.packages(c("tidyverse", "sf", "ggspatial", "prettymapr", "rosm"))`
+
+# 1. Load data
+
+```{r load}
+library(tidyverse)
+library(sf)
+library(ggspatial)
+
+mb <- read.csv("massbuilds.csv")
+mbta <- read_csv("MBTA_NOGLX.csv")
+pop_raw <- read_csv("station_population_change.csv")
+
+glimpse(mb, width = 85)
+```
+
+# 2. Ridership: build the station x year table if needed
+
+Gated entries are summed to one row per station and year. `months_covered` lets us drop incomplete years later.
+
+```{r ridership-build}
+if (!file.exists("ridership_station_year.csv")) {
+  files <- list.files(
+    "GSE_by_year",
+    pattern = "^GSE_\\d{4}\\.csv$",
+    full.names = TRUE
+  )
+  stopifnot("No GSE_by_year folder or files found" = length(files) > 0)
+
+  ridership_built <- map_dfr(files, function(f) {
+    read_csv(
+      f,
+      col_select = c(service_date, stop_id, station_name, gated_entries),
+      show_col_types = FALSE
+    ) %>%
+      mutate(
+        year = as.integer(str_extract(basename(f), "\\d{4}")),
+        month = lubridate::month(service_date)
+      ) %>%
+      group_by(stop_id, year) %>%
+      summarise(
+        station_name_gse = first(station_name),
+        annual_entries = sum(gated_entries, na.rm = TRUE),
+        months_covered = n_distinct(month),
+        .groups = "drop"
+      )
+  })
+  write_csv(ridership_built, "ridership_station_year.csv")
+}
+
+ridership_all <- read_csv("ridership_station_year.csv")
+```
+
+# 3. Clean permits
+
+```{r clean}
+flag_cols <- c(
+  "rdv",
+  "asofright",
+  "ovr55",
+  "clusteros",
+  "phased",
+  "stalled",
+  "mixed_use",
+  "yrcomp_est",
+  "headqtrs"
+)
+
+years <- 2010:2024
+
+mb_clean <- mb %>%
+  mutate(
+    zip_code = str_remove_all(zip_code, '[="]'),
+    across(all_of(flag_cols), as.logical),
+    year_compl = replace(year_compl, year_compl < 1900 | year_compl > 2050, NA)
+  ) %>%
+  filter(status == "completed", year_compl %in% years) %>%
+  mutate(
+    period = cut(
+      year_compl,
+      breaks = c(2009, 2014, 2019, 2024),
+      labels = c("2010-14", "2015-19", "2020-24")
+    )
+  )
+
+nrow(mb_clean) # expect 3687
+```
+
+# 4. Stations, spatial points, one catchment definition
+
+```{r spatial}
+stations <- mbta %>%
+  select(stop_id, stop_name, municipality = municipali, stop_lat, stop_lon)
+nrow(stations) # expect 118
+
+meters_per_mile <- 1609.34
+catchment_m <- 0.5 * meters_per_mile # used for EVERY buffer below
+
+# 26986 = Massachusetts State Plane (meters)
+mb_sf <- mb_clean %>%
+  filter(!is.na(longitude), !is.na(latitude)) %>%
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326) %>%
+  st_transform(26986)
+
+stations_sf <- stations %>%
+  st_as_sf(coords = c("stop_lon", "stop_lat"), crs = 4326) %>%
+  st_transform(26986)
+
+station_buffers <- st_buffer(stations_sf, dist = catchment_m)
+
+# nearest station + distance for every project
+nearest_idx <- st_nearest_feature(mb_sf, stations_sf)
+dist_m <- st_distance(mb_sf, stations_sf[nearest_idx, ], by_element = TRUE)
+
+mb_sf <- mb_sf %>%
+  mutate(
+    nearest_stop_id = stations_sf$stop_id[nearest_idx],
+    nearest_station = stations_sf$stop_name[nearest_idx],
+    dist_miles = as.numeric(dist_m) / meters_per_mile
+  )
+```
+
+# 5. Permit counts per catchment (overlap-safe)
+
+A project inside *k* catchments counts as 1/*k* in each, so station totals add up to the system total. The raw (double-counted) numbers are kept as well.
+
+```{r counts}
+joined <- st_join(station_buffers, mb_sf, join = st_intersects) %>%
+  st_drop_geometry() %>%
+  filter(!is.na(id)) %>%
+  add_count(id, name = "n_stations_covering") %>%
+  mutate(w = 1 / n_stations_covering)
+
+counts_by_year <- joined %>%
+  group_by(stop_id, year_compl) %>%
+  summarise(
+    n_projects = n(),
+    housing_units = sum(hu, na.rm = TRUE),
+    affordable_units = sum(affrd_unit, na.rm = TRUE),
+    commercial_sqft = sum(commsf, na.rm = TRUE),
+    n_projects_alloc = sum(w),
+    housing_units_alloc = sum(hu * w, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+sys_total <- mb_sf %>%
+  st_drop_geometry() %>%
+  filter(dist_miles <= 0.5) %>%
+  summarise(n = n(), hu = sum(hu, na.rm = TRUE))
+
+cat(
+  "System projects within 0.5 mi:",
+  sys_total$n,
+  "| allocated sum:",
+  round(sum(counts_by_year$n_projects_alloc), 1),
+  "| raw double-counted sum:",
+  sum(counts_by_year$n_projects),
+  "\n"
+)
+# expect 909 | 909 | 2464
+```
+
+# 6. Population and ridership inputs
+
+```{r inputs}
+pop <- pop_raw %>%
+  select(
+    stop_id,
+    popE_2019,
+    popE_2024,
+    pop_change,
+    pop_pct_change,
+    transitE_2019,
+    transitE_2024
+  ) %>%
+  mutate(transit_pct_change = (transitE_2024 - transitE_2019) / transitE_2019)
+
+# population exists only for 2019 and 2024 -> NA in every other year
+pop_long <- pop_raw %>%
+  select(stop_id, popE_2019, popE_2024, transitE_2019, transitE_2024) %>%
+  pivot_longer(
+    -stop_id,
+    names_to = c(".value", "year"),
+    names_pattern = "(.*)_(\\d{4})"
+  ) %>%
+  mutate(year = as.integer(year))
+
+# GLX and other stops outside our station set are dropped explicitly
+dropped <- ridership_all %>%
+  anti_join(stations, by = "stop_id") %>%
+  distinct(stop_id)
+cat("Ridership stops not in station set, dropped:", nrow(dropped), "\n") # expect 9
+
+# only full calendar years up to 2024 (drops partial 2026 and out-of-scope 2025)
+ridership <- ridership_all %>%
+  semi_join(stations, by = "stop_id") %>%
+  filter(year <= max(years), months_covered == 12)
+```
+
+# 7. Station x year panel and one-row-per-station summary
+
+```{r panel}
+panel <- stations %>%
+  select(stop_id, stop_name, municipality) %>%
+  crossing(year_compl = years) %>%
+  left_join(counts_by_year, by = c("stop_id", "year_compl")) %>%
+  mutate(across(
+    c(
+      n_projects,
+      housing_units,
+      affordable_units,
+      commercial_sqft,
+      n_projects_alloc,
+      housing_units_alloc
+    ),
+    ~ replace_na(.x, 0)
+  )) %>%
+  left_join(
+    ridership %>% select(stop_id, year, annual_entries),
+    by = c("stop_id", "year_compl" = "year")
+  ) %>%
+  left_join(pop_long, by = c("stop_id", "year_compl" = "year")) %>%
+  arrange(stop_name, year_compl) %>%
+  group_by(stop_id) %>%
+  mutate(
+    cum_projects_alloc = cumsum(n_projects_alloc),
+    cum_housing_alloc = cumsum(housing_units_alloc)
+  ) %>%
+  ungroup()
+
+dev_summary <- panel %>%
+  group_by(stop_id) %>%
+  summarise(
+    permits_2010_24 = sum(n_projects),
+    housing_2010_24 = sum(housing_units),
+    housing_alloc_2010_24 = sum(housing_units_alloc),
+    affordable_2010_24 = sum(affordable_units),
+    comm_sqft_2010_24 = sum(commercial_sqft),
+    .groups = "drop"
+  )
+
+rid_summary <- ridership %>%
+  filter(year %in% c(2019, 2024)) %>%
+  select(stop_id, year, annual_entries) %>%
+  pivot_wider(
+    names_from = year,
+    values_from = annual_entries,
+    names_prefix = "entries_"
+  ) %>%
+  mutate(ridership_recovery = entries_2024 / entries_2019) # 1 = back to 2019 level
+
+station_summary <- stations %>%
+  select(stop_id, stop_name, municipality) %>%
+  left_join(pop, by = "stop_id") %>%
+  left_join(dev_summary, by = "stop_id") %>%
+  left_join(rid_summary, by = "stop_id") %>%
+  mutate(
+    has_ridership = !is.na(entries_2019) & !is.na(entries_2024),
+    # any full-year gated data at all (61 stations). Charles/MGH and Wollaston are
+    # gated but closed for renovation in 2019, so they lack a 2019 value.
+    is_gated = stop_id %in% ridership$stop_id,
+    # ~half the stations (surface Green Line, Mattapan) have no gated data;
+    # census transit commuters in the catchment is the stand-in for those
+    demand_measure = if_else(
+      has_ridership,
+      "GSE gated entries",
+      "Census transit commuters only"
+    )
+  )
+
+cat(
+  "Stations with ridership:",
+  sum(station_summary$has_ridership),
+  "of",
+  nrow(station_summary),
+  "\n"
+) # 59 of 118
+
+write_csv(station_summary, "station_summary.csv")
+write_csv(panel, "station_year_panel.csv")
+
+station_summary %>%
+  arrange(desc(housing_alloc_2010_24)) %>%
+  select(
+    stop_name,
+    municipality,
+    permits_2010_24,
+    housing_alloc_2010_24,
+    pop_pct_change,
+    ridership_recovery
+  ) %>%
+  head(15) %>%
+  knitr::kable(
+    digits = 2,
+    col.names = c(
+      "Station",
+      "Municipality",
+      "Projects",
+      "Housing (adj.)",
+      "Pop. chg",
+      "Ridership rec."
+    )
+  )
+```
+
+# 8. Maps
+
+```{r maps, fig.width=7, fig.height=6.5}
+catchments <- station_buffers %>%
+  select(stop_id) %>%
+  left_join(
+    station_summary %>% select(-stop_name, -municipality),
+    by = "stop_id"
+  ) %>%
+  filter(is_gated)
+nrow(catchments)
+
+map_theme <- list(annotation_map_tile(type = "osm", zoom = 11), theme_void())
+# (basemap tiles need internet; delete annotation_map_tile(...) to draw without them)
+
+ggplot() +
+  map_theme +
+  geom_sf(
+    data = catchments,
+    aes(fill = housing_alloc_2010_24),
+    alpha = 0.7,
+    color = NA
+  ) +
+  scale_fill_viridis_c(
+    option = "magma",
+    direction = -1,
+    name = "Housing units\n(overlap-adjusted)"
+  ) +
+  labs(
+    title = "Housing units completed within 0.5 mi of each station, 2010-2024",
+    subtitle = "Projects in overlapping catchments are split between stations"
+  )
+
+ggplot() +
+  map_theme +
+  geom_sf(
+    data = catchments,
+    aes(fill = pop_pct_change),
+    alpha = 0.7,
+    color = NA
+  ) +
+  scale_fill_gradient2(
+    labels = scales::percent,
+    name = "Pop. change\n2019-2024"
+  ) +
+  labs(title = "Catchment population change, 2019-2024")
+
+ggplot() +
+  map_theme +
+  geom_sf(
+    data = catchments,
+    aes(fill = transit_pct_change),
+    alpha = 0.7,
+    color = NA
+  ) +
+  scale_fill_gradient2(
+    labels = scales::percent,
+    name = "Transit commuters\n2019-2024"
+  ) +
+  labs(
+    title = "Change in transit commuters living in catchment, 2019-2024",
+    subtitle = "Gated stations only"
+  )
+
+ggplot() +
+  map_theme +
+  geom_sf(
+    data = catchments,
+    aes(fill = ridership_recovery),
+    alpha = 0.7,
+    color = NA
+  ) +
+  scale_fill_viridis_c(
+    labels = scales::percent,
+    na.value = "grey80",
+    name = "2024 entries\nvs 2019"
+  ) +
+  labs(
+    title = "Ridership recovery, 2024 vs 2019",
+    subtitle = "Grey = no gated-entry data"
+  )
+```
+
+# 9. Trends
+
+```{r trends}
+# whole system, each project counted once
+system_trend <- mb_sf %>%
+  st_drop_geometry() %>%
+  filter(dist_miles <= 0.5) %>%
+  group_by(year_compl) %>%
+  summarise(
+    n_projects = n(),
+    housing_units = sum(hu, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+ggplot(system_trend, aes(year_compl, n_projects)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Completed projects within 0.5 mile of an MBTA station",
+    x = "Year completed",
+    y = "Projects"
+  ) +
+  theme_minimal()
+
+# Union Square is a GLX station and is not in this station set
+my_stations <- c(
+  "South Station",
+  "Broadway",
+  "Assembly",
+  "Downtown Crossing",
+  "Park Street",
+  "Harvard"
+)
+
+panel %>%
+  filter(stop_name %in% my_stations) %>%
+  ggplot(aes(year_compl, cum_projects_alloc, colour = stop_name)) +
+  geom_line() +
+  labs(
+    title = "Cumulative projects within 0.5 mile, since 2010 (overlap-adjusted)",
+    x = "Year",
+    y = "Cumulative projects",
+    colour = NULL
+  ) +
+  theme_minimal()
+
+panel %>%
+  filter(stop_name %in% my_stations, !is.na(annual_entries)) %>%
+  ggplot(aes(year_compl, annual_entries / 1e6, colour = stop_name)) +
+  geom_line() +
+  labs(
+    title = "Annual gated entries (millions)",
+    x = "Year",
+    y = "Entries (millions)",
+    colour = NULL
+  ) +
+  theme_minimal()
+```
+
+# 10. Development vs demand
+
+```{r scatter}
+station_summary %>%
+  filter(has_ridership) %>%
+  ggplot(aes(housing_alloc_2010_24, ridership_recovery, label = stop_name)) +
+  geom_point() +
+  geom_text(check_overlap = TRUE, vjust = -0.7, size = 3) +
+  labs(
+    x = "Housing units completed in catchment, 2010-24 (overlap-adjusted)",
+    y = "Ridership 2024 / 2019"
+  ) +
+  theme_minimal()
+
+# all stations, using the census stand-in
+station_summary %>%
+  ggplot(aes(
+    housing_alloc_2010_24,
+    transit_pct_change,
+    colour = demand_measure
+  )) +
+  geom_point() +
+  labs(
+    x = "Housing units completed in catchment, 2010-24 (overlap-adjusted)",
+    y = "Change in transit commuters, 2019-24",
+    colour = NULL
+  ) +
+  theme_minimal()
+
+station_summary %>%
+  filter(has_ridership) %>%
+  select(
+    housing_alloc_2010_24,
+    ridership_recovery,
+    pop_pct_change,
+    transit_pct_change
+  ) %>%
+  cor(use = "pairwise.complete.obs", method = "spearman") %>%
+  knitr::kable(digits = 2)
+```

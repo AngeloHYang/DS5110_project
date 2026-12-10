@@ -1,0 +1,152 @@
+---
+title: "Project temp"
+output: html_document
+---
+
+```{r}
+library(tidyverse)
+library(sf)
+```
+
+
+```{r}
+permits <- read.csv("massbuilds.csv")
+stations <- read_csv("MBTA_Systemwide_GTFS_Map.csv")
+```
+
+```{r}
+glimpse(permits)
+```
+
+```{r}
+use_cols <- c("rdv", "asofright", "ovr55", "clusteros", "phased",
+               "stalled", "mixed_use", "yrcomp_est", "headqtrs")
+```
+
+```{r}
+years <- 2010:2024
+
+mb_clean <- mb %>%
+  mutate(
+    zip_code   = str_remove_all(zip_code, '[="]'),
+    across(all_of(flag_cols), as.logical),
+    year_compl = replace(year_compl, year_compl < 1900 | year_compl > 2050, NA)
+  ) %>%
+  # year_compl is only a real (past) year for completed projects;
+  filter(status == "completed", year_compl %in% years) %>%
+  mutate(period = cut(year_compl,
+                      breaks = c(2009, 2014, 2019, 2024),
+                      labels = c("2010-14", "2015-19", "2020-24")))
+
+count(mb_clean, year_compl) # projects per year, statewide
+count(mb_clean, year_compl, yrcomp_est)  # TRUE = completion year was estimated
+```
+
+```{r}
+# 125 rows, one per station
+stations <- mbta %>%
+  select(stop_id, stop_name, municipality = municipali, stop_lat, stop_lon)
+stations
+```
+
+```{r}
+#Turn each permit projects into map points
+# 26986 = Massachusetts State Plane (meters), so distances are in meters
+mb_sf <- mb_clean %>%
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326) %>%
+  st_transform(26986) #transaform to MA spatial MassGIS
+```
+
+```{r}
+stations_sf <- stations %>%
+  st_as_sf(coords = c("stop_lon", "stop_lat"), crs = 4326) %>%
+  st_transform(26986)
+```
+
+```{r}
+meters_per_mile <- 1609.34 #exchange meters to miles for units
+```
+
+```{r}
+# Every project its nearest station + distance in miles
+nearest_idx <- st_nearest_feature(mb_sf, stations_sf)
+dist_m <- st_distance(mb_sf, stations_sf[nearest_idx, ], by_element = TRUE)
+
+mb_sf <- mb_sf %>%
+  mutate(
+    nearest_stop_id = stations_sf$stop_id[nearest_idx],
+    nearest_station = stations_sf$stop_name[nearest_idx],
+    dist_miles = as.numeric(dist_m) / meters_per_mile
+  )
+```
+
+```{r}
+station_buffers <- st_buffer(stations_sf, dist = 0.5 * meters_per_mile)
+
+counts_by_year <- st_join(station_buffers, mb_sf, join = st_intersects) %>%
+  st_drop_geometry() %>%
+  filter(!is.na(id)) %>%                       # drop stations with no match
+  group_by(stop_id, year_compl) %>%
+  summarise(
+    n_projects       = n(),
+    housing_units    = sum(hu, na.rm = TRUE),
+    affordable_units = sum(affrd_unit, na.rm = TRUE),
+    commercial_sqft  = sum(commsf, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r}
+counts_by_year
+```
+
+```{r}
+# every station x every year (years with nothing = 0)
+station_year <- stations %>%
+  select(stop_id, stop_name, municipality) %>%
+  crossing(year_compl = years) %>%
+  left_join(counts_by_year, by = c("stop_id", "year_compl")) %>%
+  mutate(across(c(n_projects, housing_units, affordable_units, commercial_sqft),
+                ~ replace_na(.x, 0))) %>%
+  arrange(stop_name, year_compl) %>%
+  group_by(stop_id) %>%
+  mutate(
+    cum_projects = cumsum(n_projects),      # running total since 2010
+    cum_housing_units = cumsum(housing_units)
+  ) %>%
+  ungroup()
+```
+
+```{r}
+station_year
+```
+
+```{r}
+# ---- Step 8: Whole-system trend (each project counted once) ----
+system_trend <- mb_sf %>%
+  st_drop_geometry() %>%
+  filter(dist_miles <= 0.5) %>%
+  group_by(year_compl) %>%
+  summarise(n_projects    = n(),
+            housing_units = sum(hu, na.rm = TRUE),
+            .groups = "drop")
+
+ggplot(system_trend, aes(year_compl, n_projects)) +
+  geom_line() + geom_point() +
+  labs(title = "Completed projects within 0.5 mile of an MBTA station",
+       x = "Year completed", y = "Projects") +
+  theme_minimal()
+```
+
+```{r}
+# Trend for speific stations, not sure if we want to use these for a visualization/graphs if we want to use certain stations as main hotspots
+my_stations <- c("South Station", "Broadway", "Union Square", "Downtown Crossing", "Park Street", "Harvard")
+
+station_year %>%
+  filter(stop_name %in% my_stations) %>%
+  ggplot(aes(year_compl, cum_projects, colour = stop_name)) +
+  geom_line() +
+  labs(title = "Cumulative projects within 0.5 mile, since 2010",
+       x = "Year", y = "Cumulative projects", colour = NULL) +
+  theme_minimal()
+```
