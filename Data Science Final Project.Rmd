@@ -308,7 +308,30 @@ station_summary <- stations %>%
         "Recovered or above 2019"
       )
     ),
-    # any full-year gated data at all (61 stations). Charles/MGH and Wollaston are
+    recovery_bin = case_when(
+      !has_ridership ~ "No comparable GSE data",
+      ridership_recovery < 0.50 ~ "Below 50%",
+      ridership_recovery < 0.60 ~ "50–59%",
+      ridership_recovery < 0.70 ~ "60–69%",
+      ridership_recovery < 0.80 ~ "70–79%",
+      ridership_recovery < 0.90 ~ "80–89%",
+      ridership_recovery < 1.00 ~ "90–99%",
+      TRUE ~ "100% or above"
+    ),
+    recovery_bin = factor(
+      recovery_bin,
+      levels = c(
+        "No comparable GSE data",
+        "Below 50%",
+        "50–59%",
+        "60–69%",
+        "70–79%",
+        "80–89%",
+        "90–99%",
+        "100% or above"
+      )
+    ),
+    # any full-year gated data at all (59 stations). Charles/MGH and Wollaston are
     # gated but closed for renovation in 2019, so they lack a 2019 value.
     is_gated = stop_id %in% ridership$stop_id,
     # ~half the stations (surface Green Line, Mattapan) have no gated data;
@@ -339,11 +362,6 @@ recovery_stats <- station_summary %>%
     median_recovery = median(ridership_recovery, na.rm = TRUE)
   )
 
-recovery_counts <- station_summary %>%
-  filter(has_ridership) %>%
-  count(recovery_status, name = "stations") %>%
-  mutate(percent = stations / sum(stations))
-
 cat(
   "Stations with comparable 2019 and 2024 ridership:",
   recovery_stats$stations,
@@ -354,23 +372,50 @@ cat(
   "%\n"
 )
 
-recovery_counts %>%
+recovery_distribution <- station_summary %>%
+  filter(has_ridership) %>%
+  count(recovery_bin, name = "stations", .drop = FALSE) %>%
+  mutate(percent = stations / sum(stations))
+
+recovery_distribution %>%
   knitr::kable(
     digits = c(0, 0, 3),
-    col.names = c("Recovery status", "Stations", "Share"),
-    caption = "Ridership recovery groups among stations with comparable 2019 and 2024 GSE data"
+    col.names = c("2024 ridership recovery", "Stations", "Share"),
+    caption = "Distribution of station ridership recovery by 10-percentage-point interval"
   )
+
+ggplot(
+  recovery_distribution,
+  aes(recovery_bin, stations, fill = recovery_bin)
+) +
+  geom_col(width = 0.72, show.legend = FALSE) +
+  geom_text(
+    aes(label = paste0(stations, "\n", scales::percent(percent, accuracy = 1))),
+    vjust = 1.15,
+    colour = "white",
+    fontface = "bold",
+    lineheight = 0.9,
+    size = 3
+  ) +
+  scale_fill_viridis_d(
+    option = "magma",
+    direction = -1,
+    begin = 0.1,
+    end = 0.85
+  ) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(
+    title = "Distribution of 2024 ridership recovery",
+    x = NULL,
+    y = "Number of stations"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 25, hjust = 1))
 
 strongest_recovery <- station_summary %>%
   filter(has_ridership) %>%
   arrange(desc(ridership_recovery)) %>%
-  select(
-    stop_name,
-    recovery_status,
-    entries_2019,
-    entries_2024,
-    ridership_recovery
-  ) %>%
+  select(stop_name, entries_2019, entries_2024, ridership_recovery) %>%
   mutate(
     ridership_recovery = scales::percent(ridership_recovery, accuracy = 0.1)
   ) %>%
@@ -379,13 +424,7 @@ strongest_recovery <- station_summary %>%
 weakest_recovery <- station_summary %>%
   filter(has_ridership) %>%
   arrange(ridership_recovery) %>%
-  select(
-    stop_name,
-    recovery_status,
-    entries_2019,
-    entries_2024,
-    ridership_recovery
-  ) %>%
+  select(stop_name, entries_2019, entries_2024, ridership_recovery) %>%
   mutate(
     ridership_recovery = scales::percent(ridership_recovery, accuracy = 0.1)
   ) %>%
